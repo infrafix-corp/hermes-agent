@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -176,35 +175,71 @@ def run_codex_app_server_turn(
 
 
 
-def _responses_null_output_iterable_error(exc: BaseException) -> bool:
-    """True when the OpenAI SDK trips over terminal response.output=None."""
-    text = str(exc)
-    return isinstance(exc, TypeError) and "NoneType" in text and "not iterable" in text
+def _backfill_responses_stream_output(
+    final_response: Any,
+    collected_output_items: list,
+    collected_text_deltas: list,
+    *,
+    has_tool_calls: bool,
+    log_label: str,
+    model: str = None,
+):
+    """Recover Responses streams whose terminal response has null/empty output.
 
+    Some OpenAI-compatible Responses providers stream valid output_item.done
+    events and then send a terminal response with output=None. The OpenAI SDK
+    may raise before get_final_response() returns, so reconstruct the final
+    response from events already seen. Based on NousResearch/hermes-agent
+    PR #11182.
+    """
+    if final_response is None:
+        final_response = SimpleNamespace(status="completed", model=model, output=[], usage=None)
 
-def _codex_backfilled_response(output_items: list, text_parts: list, *, has_tool_calls: bool, model: str = None):
-    """Build a minimal Responses-like object from events already streamed."""
-    if output_items:
-        return SimpleNamespace(
-            output=list(output_items),
-            usage=None,
-            status="completed",
-            model=model,
+    if isinstance(final_response, dict):
+        output = final_response.get("output")
+        if model and not final_response.get("model"):
+            final_response["model"] = model
+    else:
+        output = getattr(final_response, "output", None)
+        if model and not getattr(final_response, "model", None):
+            final_response.model = model
+
+    if isinstance(output, list) and output:
+        return final_response
+
+    def _set_output(value: list) -> None:
+        if isinstance(final_response, dict):
+            final_response["output"] = value
+        else:
+            final_response.output = value
+
+    if collected_output_items:
+        _set_output(list(collected_output_items))
+        logger.debug(
+            "%s: backfilled %d output items from stream events",
+            log_label,
+            len(collected_output_items),
         )
-    if text_parts and not has_tool_calls:
-        assembled = "".join(text_parts)
-        return SimpleNamespace(
-            output=[SimpleNamespace(
+    elif collected_text_deltas and not has_tool_calls:
+        assembled = "".join(collected_text_deltas)
+        _set_output([
+            SimpleNamespace(
                 type="message",
                 role="assistant",
                 status="completed",
                 content=[SimpleNamespace(type="output_text", text=assembled)],
-            )],
-            usage=None,
-            status="completed",
-            model=model,
+            )
+        ])
+        logger.debug(
+            "%s: synthesized output from %d text deltas (%d chars)",
+            log_label,
+            len(collected_text_deltas),
+            len(assembled),
         )
-    return None
+    elif not isinstance(output, list):
+        _set_output([])
+
+    return final_response
 
 
 def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta: callable = None):
@@ -223,14 +258,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         if agent._interrupt_requested:
             raise InterruptedError("Agent interrupted before Codex stream retry")
         collected_output_items: list = []
+        terminal_response = None
         try:
             with active_client.responses.stream(**api_kwargs) as stream:
                 for event in stream:
-                    # Mark stream activity for the TTFB watchdog in
-                    # interruptible_api_call. The Codex backend can accept the
-                    # connection but never emit a single event; this timestamp
-                    # staying None tells the watchdog no bytes are flowing.
-                    agent._codex_stream_last_event_ts = time.time()
                     agent._touch_activity("receiving stream response")
                     if agent._interrupt_requested:
                         break
@@ -265,39 +296,63 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         done_item = getattr(event, "item", None)
                         if done_item is not None:
                             collected_output_items.append(done_item)
-                    # Log non-completed terminal events for diagnostics
-                    elif event_type in {"response.incomplete", "response.failed"}:
-                        resp_obj = getattr(event, "response", None)
-                        status = getattr(resp_obj, "status", None) if resp_obj else None
-                        incomplete_details = getattr(resp_obj, "incomplete_details", None) if resp_obj else None
-                        logger.warning(
-                            "Codex Responses stream received terminal event %s "
-                            "(status=%s, incomplete_details=%s, streamed_chars=%d). %s",
-                            event_type, status, incomplete_details,
-                            sum(len(p) for p in agent._codex_streamed_text_parts),
-                            agent._client_log_context(),
-                        )
-                final_response = stream.get_final_response()
-                # PATCH: ChatGPT Codex backend streams valid output items
-                # but get_final_response() can return an empty output list.
-                # Backfill from collected items or synthesize from deltas.
-                _out = getattr(final_response, "output", None)
-                if _out is None or (isinstance(_out, list) and not _out):
-                    recovered = _codex_backfilled_response(
+                    elif event_type in {"response.completed", "response.incomplete", "response.failed"}:
+                        terminal_response = getattr(event, "response", None)
+                        if event_type in {"response.incomplete", "response.failed"}:
+                            status = getattr(terminal_response, "status", None) if terminal_response else None
+                            incomplete_details = getattr(terminal_response, "incomplete_details", None) if terminal_response else None
+                            logger.warning(
+                                "Codex Responses stream received terminal event %s "
+                                "(status=%s, incomplete_details=%s, streamed_chars=%d). %s",
+                                event_type, status, incomplete_details,
+                                sum(len(p) for p in agent._codex_streamed_text_parts),
+                                agent._client_log_context(),
+                            )
+                if terminal_response is not None:
+                    return _backfill_responses_stream_output(
+                        terminal_response,
                         collected_output_items,
                         agent._codex_streamed_text_parts,
                         has_tool_calls=has_tool_calls,
+                        log_label="Codex stream",
                         model=api_kwargs.get("model"),
                     )
-                    if recovered is not None:
-                        final_response.output = recovered.output
-                        logger.debug(
-                            "Codex stream: backfilled missing output from stream events "
-                            "(items=%d, text_parts=%d)",
-                            len(collected_output_items),
-                            len(agent._codex_streamed_text_parts),
-                        )
-                return final_response
+                try:
+                    final_response = stream.get_final_response()
+                except TypeError as exc:
+                    err_text = str(exc)
+                    if "NoneType" not in err_text or "not iterable" not in err_text:
+                        raise
+                    if not (collected_output_items or agent._codex_streamed_text_parts):
+                        raise
+                    final_response = None
+                return _backfill_responses_stream_output(
+                    final_response,
+                    collected_output_items,
+                    agent._codex_streamed_text_parts,
+                    has_tool_calls=has_tool_calls,
+                    log_label="Codex stream",
+                    model=api_kwargs.get("model"),
+                )
+        except TypeError as exc:
+            err_text = str(exc)
+            if "NoneType" not in err_text or "not iterable" not in err_text:
+                raise
+            if not (collected_output_items or agent._codex_streamed_text_parts):
+                raise
+            logger.debug(
+                "Codex Responses stream final parse failed after streamed events; backfilling. %s error=%s",
+                agent._client_log_context(),
+                err_text,
+            )
+            return _backfill_responses_stream_output(
+                None,
+                collected_output_items,
+                agent._codex_streamed_text_parts,
+                has_tool_calls=has_tool_calls,
+                log_label="Codex stream",
+                model=api_kwargs.get("model"),
+            )
         except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
             if attempt < max_stream_retries:
                 logger.debug(
@@ -314,30 +369,6 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 exc,
             )
             return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
-        except TypeError as exc:
-            if _responses_null_output_iterable_error(exc):
-                recovered = _codex_backfilled_response(
-                    collected_output_items,
-                    agent._codex_streamed_text_parts,
-                    has_tool_calls=has_tool_calls,
-                    model=api_kwargs.get("model"),
-                )
-                if recovered is not None:
-                    logger.debug(
-                        "Codex Responses stream parser hit response.output=None; "
-                        "recovered from streamed events (items=%d, text_parts=%d). %s",
-                        len(collected_output_items),
-                        len(agent._codex_streamed_text_parts),
-                        agent._client_log_context(),
-                    )
-                    return recovered
-                logger.debug(
-                    "Codex Responses stream parser hit response.output=None without "
-                    "recoverable events; falling back to create(stream=True). %s",
-                    agent._client_log_context(),
-                )
-                return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
-            raise
         except RuntimeError as exc:
             err_text = str(exc)
             missing_completed = "response.completed" in err_text
@@ -456,7 +487,7 @@ def run_codex_create_stream_fallback(agent, api_kwargs: dict, client: Any = None
                     delta = event.get("delta", "")
                 if delta:
                     collected_text_deltas.append(delta)
-            elif event_type and "function_call" in event_type:
+            elif "function_call" in str(event_type):
                 has_tool_calls = True
 
             if event_type not in {"response.completed", "response.incomplete", "response.failed"}:
@@ -466,24 +497,32 @@ def run_codex_create_stream_fallback(agent, api_kwargs: dict, client: Any = None
             if terminal_response is None and isinstance(event, dict):
                 terminal_response = event.get("response")
             if terminal_response is not None:
-                # Backfill empty output from collected stream events
-                _out = getattr(terminal_response, "output", None)
-                if _out is None or (isinstance(_out, list) and not _out):
-                    recovered = _codex_backfilled_response(
-                        collected_output_items,
-                        collected_text_deltas,
-                        has_tool_calls=has_tool_calls,
-                        model=fallback_kwargs.get("model"),
-                    )
-                    if recovered is not None:
-                        terminal_response.output = recovered.output
-                        logger.debug(
-                            "Codex fallback stream: backfilled missing output "
-                            "(items=%d, text_parts=%d)",
-                            len(collected_output_items),
-                            len(collected_text_deltas),
-                        )
-                return terminal_response
+                return _backfill_responses_stream_output(
+                    terminal_response,
+                    collected_output_items,
+                    collected_text_deltas,
+                    has_tool_calls=has_tool_calls,
+                    log_label="Codex fallback stream",
+                    model=fallback_kwargs.get("model"),
+                )
+    except TypeError as exc:
+        err_text = str(exc)
+        if "NoneType" not in err_text or "not iterable" not in err_text:
+            raise
+        if not (collected_output_items or collected_text_deltas):
+            raise
+        logger.debug(
+            "Codex fallback stream final parse failed after streamed events; backfilling. error=%s",
+            err_text,
+        )
+        return _backfill_responses_stream_output(
+            None,
+            collected_output_items,
+            collected_text_deltas,
+            has_tool_calls=has_tool_calls,
+            log_label="Codex fallback stream",
+            model=fallback_kwargs.get("model"),
+        )
     finally:
         close_fn = getattr(stream_or_response, "close", None)
         if callable(close_fn):
